@@ -1,0 +1,359 @@
+name: Build All 23 Kernels .ko (1 File ZIP)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-gki:
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        kernel:
+          - { ver: "6.6",  branch: "common-android15-6.6" }
+          - { ver: "6.1",  branch: "common-android14-6.1" }
+          - { ver: "5.15", branch: "common-android14-5.15" }
+          - { ver: "5.10", branch: "common-android12-5.10" }
+
+    name: GKI ${{ matrix.kernel.ver }}
+    steps:
+      - name: Dọn dẹp ổ đĩa 40GB
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+
+      - name: Cache Bazel Disk
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/bazel-disk
+          key: bazel-disk-${{ matrix.kernel.ver }}-v1
+
+      - name: Cài đặt công cụ
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git curl wget repo python3 python-is-python3 build-essential zip unzip bc bison flex libssl-dev libelf-dev
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Tải mã nguồn GKI
+        run: |
+          mkdir -p workspace && cd workspace
+          repo init -u https://android.googlesource.com/kernel/manifest -b ${{ matrix.kernel.branch }} --depth=1
+          repo sync -c -j$(nproc) --no-tags --no-clone-bundle
+
+      - name: Tích hợp MemKernel
+        run: |
+          cd workspace/common
+          mkdir -p drivers/memkernel
+          git clone --depth=1 https://github.com/Poko-Apps/MemKernel.git /tmp/memkernel
+          cp -r /tmp/memkernel/kernel/* drivers/memkernel/
+
+          sed -i 's/default y/default m/' drivers/memkernel/Kconfig 2>/dev/null || true
+
+          if ! grep -q "drivers/memkernel/Kconfig" drivers/Kconfig; then
+            sed -i '/endmenu/i source "drivers/memkernel/Kconfig"' drivers/Kconfig
+          fi
+          if ! grep -q "memkernel" drivers/Makefile; then
+            echo 'obj-$(CONFIG_MEMKERNEL) += memkernel/' >> drivers/Makefile
+          fi
+
+          if [ -f "modules.bzl" ]; then
+            if ! grep -q "drivers/memkernel/memkernel.ko" modules.bzl; then
+              sed -i '/COMMON_GKI_MODULES_LIST = \[/a \    "drivers/memkernel/memkernel.ko",' modules.bzl
+            fi
+          fi
+
+          if [ -f "android/gki_aarch64_modules" ]; then
+            if ! grep -q "drivers/memkernel/memkernel.ko" android/gki_aarch64_modules; then
+              echo "drivers/memkernel/memkernel.ko" >> android/gki_aarch64_modules
+            fi
+          fi
+
+      - name: Biên dịch GKI (ThinLTO + Disk Cache)
+        run: |
+          cd workspace
+          mkdir -p "$HOME/.cache/bazel-disk"
+          if [ -f "tools/bazel" ]; then
+            tools/bazel run --lto=thin --disk_cache="$HOME/.cache/bazel-disk" //common:kernel_aarch64_dist
+          elif [ -f "build/build.sh" ]; then
+            LTO=thin BUILD_CONFIG=common/build.config.gki.aarch64 build/build.sh || {
+              ORDER_FILE=$(find out -name "modules.order" -path "*/common/modules.order" | head -n 1)
+              if [ -n "$ORDER_FILE" ] && [ -f "common/android/gki_aarch64_modules" ]; then
+                cp "$ORDER_FILE" common/android/gki_aarch64_modules
+                LTO=thin BUILD_CONFIG=common/build.config.gki.aarch64 build/build.sh
+              else
+                exit 1
+              fi
+            }
+          fi
+
+      - name: Thu thập file .ko
+        run: |
+          mkdir -p output
+          KO_FILE=$(find workspace/out -name "*memkernel*.ko" -type f | head -n 1)
+          if [ -n "$KO_FILE" ]; then
+            cp "$KO_FILE" output/memkernel_gki_${{ matrix.kernel.ver }}.ko
+          fi
+
+      - name: Chuyển file .ko sang bước đóng gói
+        uses: actions/upload-artifact@v4
+        with:
+          name: artifact-gki-${{ matrix.kernel.ver }}
+          path: output/*.ko
+          retention-days: 1
+          if-no-files-found: ignore
+          
+  build-legacy:
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target_kernel:
+          - '5.4'
+          - '5.4b'
+          - '5.4c'
+          - '5.4d'
+          - '4.19.191'
+          - '4.19.191b'
+          - '4.19.191c'
+          - '4.19.157'
+          - '4.19.157b'
+          - '4.19.157c'
+          - '4.19.113'
+          - '4.19.81'
+          - '4.14.186'
+          - '4.14.186b'
+          - '4.14.186c'
+          - '4.14.186d'
+          - '4.14.180'
+          - '4.14.117'
+          - '4.9.186'
+
+    name: Legacy ${{ matrix.target_kernel }}
+    steps:
+      - name: Xác định dòng Kernel
+        id: family
+        run: |
+          K="${{ matrix.target_kernel }}"
+          if [[ "$K" =~ ^5\.4 ]]; then
+            echo "family=5.4" >> $GITHUB_OUTPUT
+            echo "branch=android12-5.4" >> $GITHUB_OUTPUT
+          elif [[ "$K" =~ ^4\.19 ]]; then
+            echo "family=4.19" >> $GITHUB_OUTPUT
+            echo "branch=android-4.19" >> $GITHUB_OUTPUT
+          elif [[ "$K" =~ ^4\.14 ]]; then
+            echo "family=4.14" >> $GITHUB_OUTPUT
+            echo "branch=android-4.14" >> $GITHUB_OUTPUT
+          else
+            echo "family=4.9" >> $GITHUB_OUTPUT
+            echo "branch=android-4.9" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Cache AOSP Clang
+        id: cache-clang
+        uses: actions/cache@v4
+        with:
+          path: ~/clang-android
+          key: clang-android12-v1
+
+      - name: Cache ccache theo dòng Kernel
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ steps.family.outputs.family }}-v1
+
+      - name: Cài đặt công cụ và Clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git curl wget build-essential zip unzip bc bison flex libssl-dev libelf-dev gcc-aarch64-linux-gnu ccache
+          if [ "${{ steps.cache-clang.outputs.cache-hit }}" != "true" ]; then
+            git clone --depth=1 https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 -b android12-release "$HOME/clang-android"
+          fi
+
+      - name: Tải mã nguồn Kernel
+        run: |
+          BRANCH="${{ steps.family.outputs.branch }}"
+          if ! git clone --depth=1 https://android.googlesource.com/kernel/common -b "$BRANCH" kernel_src; then
+            git clone --depth=1 https://android.googlesource.com/kernel/common -b "deprecated/$BRANCH" kernel_src
+          fi
+
+      - name: Tích hợp MemKernel
+        run: |
+          cd kernel_src
+          mkdir -p drivers/memkernel
+          git clone --depth=1 https://github.com/Poko-Apps/MemKernel.git /tmp/memkernel
+          cp -r /tmp/memkernel/kernel/* drivers/memkernel/
+
+          sed -i 's/default y/default m/' drivers/memkernel/Kconfig 2>/dev/null || true
+
+          if ! grep -q "drivers/memkernel/Kconfig" drivers/Kconfig; then
+            sed -i '/endmenu/i source "drivers/memkernel/Kconfig"' drivers/Kconfig
+          fi
+          if ! grep -q "memkernel" drivers/Makefile; then
+            echo 'obj-$(CONFIG_MEMKERNEL) += memkernel/' >> drivers/Makefile
+          fi
+
+      - name: Biên dịch Kernel (ccache)
+        run: |
+          cd kernel_src
+          CLANG_DIR=$(find "$HOME/clang-android" -name "clang-r*" -type d | head -n 1)
+          export PATH="${CLANG_DIR}/bin:${PATH}"
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export CCACHE_DIR="$HOME/.ccache"
+          export CCACHE_MAXSIZE="800M"
+          export CLANG_TRIPLE=aarch64-linux-gnu-
+          export CROSS_COMPILE=aarch64-linux-gnu-
+
+          ccache -z
+          make O=out defconfig
+
+          if [ -x "./scripts/config" ]; then
+            ./scripts/config --file out/.config -e MODULES -m MEMKERNEL
+          else
+            echo "CONFIG_MODULES=y" >> out/.config
+            echo "CONFIG_MEMKERNEL=m" >> out/.config
+          fi
+          make O=out olddefconfig
+
+          make -j$(nproc) O=out CC="ccache clang" HOSTCC="ccache gcc" CROSS_COMPILE=aarch64-linux-gnu- || true
+          ccache -s
+
+      - name: Thu thập file .ko
+        run: |
+          mkdir -p output
+          KO_FILE=$(find kernel_src/out -name "*memkernel*.ko" -type f | head -n 1)
+          if [ -n "$KO_FILE" ]; then
+            cp "$KO_FILE" output/memkernel_${{ matrix.target_kernel }}.ko
+          fi
+
+      - name: Chuyển file .ko sang bước đóng gói
+        uses: actions/upload-artifact@v4
+        with:
+          name: artifact-legacy-${{ matrix.target_kernel }}
+          path: output/*.ko
+          retention-days: 1
+          if-no-files-found: ignore
+          
+  release-all:
+    needs: [build-gki, build-legacy]
+    if: always()
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Tải các file .ko từ các job build
+        uses: actions/download-artifact@v4
+        with:
+          path: all_outputs
+          merge-multiple: true
+
+      - name: Đóng gói tất cả .ko + Script vào 1 file ZIP duy nhất
+        run: |
+          mkdir -p ko_bundle
+          find all_outputs -type f -name "*.ko" -exec cp -f {} ko_bundle/ \;
+
+          KO_COUNT=$(find ko_bundle -maxdepth 1 -type f -name "*.ko" | wc -l)
+          echo "=== Tổng số file .ko gom được: $KO_COUNT ==="
+          if [ "$KO_COUNT" -eq 0 ]; then
+            echo "[-] Lỗi: Không có file .ko nào được build!"
+            exit 1
+          fi
+
+          # Script tự tìm kernel và nạp module
+          cat << 'EOF' > ko_bundle/auto_load.sh
+          #!/system/bin/sh
+          if [ "$(id -u)" != "0" ]; then
+            exec su -c "/system/bin/sh \"$0\" \"$@\""
+          fi
+
+          DIR="$(cd "$(dirname "$0")" && pwd)"
+          MOD_NAME="memkernel"
+
+          if grep -q "^${MOD_NAME} " /proc/modules 2>/dev/null; then
+            echo "[!] Module ${MOD_NAME} đã được nạp từ trước."
+            exit 0
+          fi
+
+          K_FULL="$(uname -r)"
+          K_VER="${K_FULL%%[-+]*}"
+          K_SHORT="${K_VER%.*}"
+
+          echo "[*] Kernel máy: $K_FULL (ver=$K_VER, short=$K_SHORT)"
+
+          try_load() {
+            for mod in "$@"; do
+              [ -f "$mod" ] || continue
+              echo "[*] Đang thử nạp: $(basename "$mod")"
+              if insmod "$mod" 2>/dev/null; then
+                echo "[+] Đã nạp thành công: $(basename "$mod")"
+                return 0
+              fi
+            done
+            return 1
+          }
+
+          if [ -n "$K_VER" ]; then
+            try_load "$DIR"/*"${K_VER}"*.ko && exit 0
+          fi
+
+          if [ -n "$K_SHORT" ]; then
+            try_load "$DIR"/*"${K_SHORT}"*.ko && exit 0
+          fi
+
+          try_load "$DIR"/*.ko && exit 0
+
+          echo "[-] Không tìm thấy file .ko tương thích với kernel $K_FULL!"
+          exit 1
+          EOF
+
+          # Script gỡ module
+          cat << 'EOF' > ko_bundle/unload.sh
+          #!/system/bin/sh
+          if [ "$(id -u)" != "0" ]; then
+            exec su -c "/system/bin/sh \"$0\" \"$@\""
+          fi
+
+          MOD_NAME="${1:-memkernel}"
+
+          if ! grep -q "^${MOD_NAME} " /proc/modules 2>/dev/null; then
+            echo "[!] Module ${MOD_NAME} hiện chưa được nạp."
+            exit 0
+          fi
+
+          if rmmod "$MOD_NAME"; then
+            echo "[+] Đã gỡ thành công module: $MOD_NAME"
+            exit 0
+          else
+            echo "[-] Gỡ module ${MOD_NAME} thất bại."
+            exit 1
+          fi
+          EOF
+
+          chmod +x ko_bundle/auto_load.sh ko_bundle/unload.sh
+
+          command -v zip >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y zip)
+          cd ko_bundle
+          zip -r9 ../MemKernel_All_KO.zip .
+          cd ..
+
+      - name: Xuất file tổng vào Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: MemKernel_All_KO
+          path: MemKernel_All_KO.zip
+
+      - name: Phát hành 1 file ZIP duy nhất lên Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="MemKernel-Full-23-KO"
+          TITLE="Bộ Sưu Tập MemKernel .ko Trọn Gói (23 Kernels)"
+          gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$TAG" MemKernel_All_KO.zip --title "$TITLE" --notes "Gồm tất cả file .ko của 23 phiên bản kernel kèm auto_load.sh và unload.sh"
