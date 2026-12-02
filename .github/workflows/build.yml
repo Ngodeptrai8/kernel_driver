@@ -30,6 +30,11 @@ jobs:
           large-packages: true
           docker-images: true
 
+      - name: Lấy mã nguồn từ repo hiện tại
+        uses: actions/checkout@v4
+        with:
+          path: memkernel_src
+
       - name: Cache Bazel Disk
         uses: actions/cache@v4
         with:
@@ -53,8 +58,7 @@ jobs:
         run: |
           cd workspace/common
           mkdir -p drivers/memkernel
-          git clone --depth=1 https://github.com/Poko-Apps/MemKernel.git /tmp/memkernel
-          cp -r /tmp/memkernel/kernel/* drivers/memkernel/
+          cp -r "$GITHUB_WORKSPACE/memkernel_src/kernel/"* drivers/memkernel/
 
           sed -i 's/default y/default m/' drivers/memkernel/Kconfig 2>/dev/null || true
 
@@ -110,7 +114,7 @@ jobs:
           path: output/*.ko
           retention-days: 1
           if-no-files-found: ignore
-          
+
   build-legacy:
     runs-on: ubuntu-22.04
     strategy:
@@ -139,6 +143,11 @@ jobs:
 
     name: Legacy ${{ matrix.target_kernel }}
     steps:
+      - name: Lấy mã nguồn từ repo hiện tại
+        uses: actions/checkout@v4
+        with:
+          path: memkernel_src
+
       - name: Xác định dòng Kernel
         id: family
         run: |
@@ -189,8 +198,7 @@ jobs:
         run: |
           cd kernel_src
           mkdir -p drivers/memkernel
-          git clone --depth=1 https://github.com/Poko-Apps/MemKernel.git /tmp/memkernel
-          cp -r /tmp/memkernel/kernel/* drivers/memkernel/
+          cp -r "$GITHUB_WORKSPACE/memkernel_src/kernel/"* drivers/memkernel/
 
           sed -i 's/default y/default m/' drivers/memkernel/Kconfig 2>/dev/null || true
 
@@ -242,7 +250,7 @@ jobs:
           path: output/*.ko
           retention-days: 1
           if-no-files-found: ignore
-          
+
   release-all:
     needs: [build-gki, build-legacy]
     if: always()
