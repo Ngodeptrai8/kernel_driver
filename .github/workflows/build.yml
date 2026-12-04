@@ -232,7 +232,7 @@ jobs:
           fi
           make O=out olddefconfig
 
-          make -j$(nproc) O=out CC="ccache clang" HOSTCC="ccache gcc" CROSS_COMPILE=aarch64-linux-gnu- || true
+          make -j$(nproc) O=out CC="ccache clang" HOSTCC="ccache gcc" CROSS_COMPILE=aarch64-linux-gnu-
           ccache -s
 
       - name: Thu thập file .ko
@@ -253,7 +253,7 @@ jobs:
 
   release-all:
     needs: [build-gki, build-legacy]
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-22.04
     steps:
       - name: Tải các file .ko từ các job build
@@ -360,6 +360,7 @@ jobs:
       - name: Phát hành 1 file ZIP duy nhất lên Releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           TAG="MemKernel-Full-23-KO"
           TITLE="Bộ Sưu Tập MemKernel .ko Trọn Gói (23 Kernels)"
